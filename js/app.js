@@ -1,35 +1,29 @@
 /* ============================================================
- * SpriteCraft — главный контроллер.
- * Связывает UI с модулями auth / presets / generator / collection.
- *
- * Запускается в двух режимах:
- *   - DEMO_MODE: пресеты из demo-presets.js, вход отключён.
- *   - PROD: всё из Supabase.
- *
- * Сборка: один ES-модуль, грузится через <script type="module">.
+ * SpriteCraft — главный контроллер v2.0
+ * Поддержка: i18n (RU/EN), фильтр по категориям, BYOK
+ * провайдеры (HuggingFace / Gemini / OpenAI / Pollinations).
  * ============================================================ */
 
 import { CONFIG, DEMO_MODE } from "./config.js";
 import {
   $, $$, on, toast, openModal, closeModal,
-  downloadDataUrl, imageToDataUrl, initials,
+  downloadDataUrl, initials,
 } from "./utils.js";
 import { auth } from "./auth.js";
 import { presets, ProLockedError } from "./presets.js";
 import { generate, generateBatch, getSettings, saveSettings, ProLockedError as GenProErr } from "./generator.js";
 import { collection } from "./collection.js";
+import { initLang, getLang, setLang, applyTranslations, t, pluralRu } from "./i18n.js";
 
-// ----------------------------------------------------------------
-// DOM refs
-// ----------------------------------------------------------------
 const els = {
+  langSwitch:        $("#langSwitch"),
   presetGrid:        $("#presetGrid"),
+  categoryBar:       $("#categoryBar"),
   promptInput:       $("#promptInput"),
   generateBtn:       $("#generateBtn"),
   batchBtn:          $("#batchBtn"),
   transparentBg:     $("#transparentBg"),
   watermarkToggle:   $("#watermarkToggle"),
-
   resultCanvas:      $("#resultCanvas"),
   resultPlaceholder: $("#resultPlaceholder"),
   resultSpinner:     $("#resultSpinner"),
@@ -42,17 +36,13 @@ const els = {
   resultErrorText:   $("#resultErrorText"),
   resultBatch:       $("#resultBatch"),
   batchItems:        $$(".batch-item"),
-
   downloadBtn:       $("#downloadBtn"),
   saveToCollectionBtn: $("#saveToCollectionBtn"),
-
-  // header / modals
   signInBtn:         $("#signInBtn"),
   authArea:          $("#authArea"),
   settingsBtn:       $("#settingsBtn"),
   collectionBtn:     $("#collectionBtn"),
   collectionBadge:   $("#collectionBadge"),
-
   authModal:         $("#authModal"),
   authModalTitle:    $("#authModalTitle"),
   authForm:          $("#authForm"),
@@ -62,7 +52,6 @@ const els = {
   authSubmit:        $("#authSubmit"),
   authSwitch:        $("#authSwitch"),
   authSwitchText:    $("#authSwitchText"),
-
   settingsModal:      $("#settingsModal"),
   providerSelect:     $("#providerSelect"),
   apiKeyInput:        $("#apiKeyInput"),
@@ -70,98 +59,121 @@ const els = {
   imageSizeSelect:   $("#imageSizeSelect"),
   saveSettingsBtn:    $("#saveSettingsBtn"),
   toggleKeyVisibility: $("#toggleKeyVisibility"),
-
+  keyHintCards:       $$("[data-show-for]"),
   proModal:          $("#proModal"),
   proStyleName:      $("#proStyleName"),
   payCryptoBtn:      $("#payCryptoBtn"),
   payTributeBtn:     $("#payTributeBtn"),
-
   collectionModal:   $("#collectionModal"),
   collectionGrid:    $("#collectionGrid"),
   collectionCount:   $("#collectionCount"),
   clearCollectionBtn:$("#clearCollectionBtn"),
 };
 
-let authMode = "signin"; // "signin" | "signup"
-let lastResult = null;   // { dataUrl, styleTitle, prompt, styleId }
-let batchResults = [];  // для пакетной генерации
+let authMode = "signin";
+let lastResult = null;
+let batchResults = [];
+let currentCategory = "all";
 
-// ----------------------------------------------------------------
-// INIT
-// ----------------------------------------------------------------
 async function init() {
-  // 1. Settings → UI
+  initLang();
+  updateLangButtons();
+  applyTranslations();
+  on(document, "langchange", () => {
+    updateLangButtons();
+    renderCategoryBar();
+    renderPresets();
+    renderAuth();
+    renderCollection();
+    refreshProUi();
+    updateApiKeyVisibility();
+  });
   const s = getSettings();
-  els.providerSelect.value = s.provider in CONFIG.PROVIDERS ? s.provider : "pollinations";
+  els.providerSelect.value = s.provider in CONFIG.PROVIDERS ? s.provider : "huggingface";
   els.imageSizeSelect.value = String(s.imageSize || 1024);
   els.apiKeyInput.value = s.apiKey || "";
   updateApiKeyVisibility();
-
-  // 2. Auth init
   await auth.init();
   renderAuth();
-
-  // 3. Пресеты
-  on(presets, "loaded", renderPresets);
+  on(presets, "loaded", () => {
+    renderCategoryBar();
+    renderPresets();
+  });
   await presets.load();
-
-  // 4. Коллекция
   updateCollectionBadge();
   on(collection, "change", updateCollectionBadge);
   renderCollection();
-
-  // 5. Подписки
   bindEvents();
 }
 
-// ----------------------------------------------------------------
-// AUTH UI
-// ----------------------------------------------------------------
+function updateLangButtons() {
+  const lang = getLang();
+  $$(".lang-btn", els.langSwitch).forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.lang === lang);
+  });
+}
+
+function bindLanguageSwitch() {
+  $$(".lang-btn", els.langSwitch).forEach((btn) => {
+    on(btn, "click", () => { setLang(btn.dataset.lang); });
+  });
+}
+
 function renderAuth() {
   const user = auth.getUser();
   if (!user) {
     els.signInBtn.style.display = "";
-    els.signInBtn.textContent = "Войти";
-    // убираем chip если есть
+    els.signInBtn.textContent = t("nav.signin");
     const chip = els.authArea.querySelector(".user-chip");
     if (chip) chip.remove();
     return;
   }
   els.signInBtn.style.display = "none";
-  const chip = document.createElement("div");
-  chip.className = "user-chip";
-  chip.innerHTML = `
-    <span class="avatar">${initials(user.email)}</span>
-    <span class="user-email">${escapeHtml(user.email)}</span>
-    ${user.is_pro ? '<span class="pro-tag">PRO</span>' : ""}
-  `;
-  // chip — кликабельный: открывает меню signOut
-  chip.style.cursor = "pointer";
-  chip.title = "Нажми, чтобы выйти";
-  on(chip, "click", async () => {
-    if (confirm("Выйти из аккаунта?")) {
-      await auth.signOut();
-      toast("Вы вышли", "info");
-    }
-  });
-  // удаляем старый chip
   const old = els.authArea.querySelector(".user-chip");
   if (old) old.remove();
+  const chip = document.createElement("div");
+  chip.className = "user-chip";
+  chip.innerHTML = `<span class="avatar">${initials(user.email)}</span><span class="user-email">${escapeHtml(user.email)}</span>${user.is_pro ? '<span class="pro-tag">PRO</span>' : ""}`;
+  chip.style.cursor = "pointer";
+  chip.title = "Sign out";
+  on(chip, "click", async () => {
+    if (confirm(getLang() === "en" ? "Sign out?" : "Выйти из аккаунта?")) {
+      await auth.signOut();
+      toast(t("toast.signout"), "info");
+    }
+  });
   els.authArea.appendChild(chip);
-
-  // Обновим доступность Pro-фишек
   refreshProUi();
 }
 
-// ----------------------------------------------------------------
-// PRESETS UI
-// ----------------------------------------------------------------
-function renderPresets(list) {
+function renderCategoryBar() {
+  const cats = presets.categories();
+  els.categoryBar.innerHTML = "";
+  for (const c of cats) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "category-pill" + (c.id === currentCategory ? " active" : "");
+    btn.dataset.cat = c.id;
+    btn.innerHTML = `${escapeHtml(c.label)}<span class="count">${c.count}</span>`;
+    on(btn, "click", () => {
+      currentCategory = c.id;
+      presets.setCategory(c.id);
+      $$(".category-pill", els.categoryBar).forEach((b) =>
+        b.classList.toggle("active", b.dataset.cat === c.id));
+      renderPresets();
+    });
+    els.categoryBar.appendChild(btn);
+  }
+}
+
+function renderPresets() {
+  const list = presets.list(currentCategory);
   if (!list.length) {
-    els.presetGrid.innerHTML = '<div class="preset-grid-loading">Стили не найдены</div>';
+    els.presetGrid.innerHTML = `<div class="preset-grid-loading">—</div>`;
     return;
   }
   els.presetGrid.innerHTML = "";
+  const sel = presets.selected();
   for (const p of list) {
     const card = document.createElement("button");
     card.type = "button";
@@ -169,7 +181,7 @@ function renderPresets(list) {
     card.dataset.id = p.id;
     const locked = !presets.isAccessible(p.id);
     if (locked) card.classList.add("locked");
-
+    if (sel && sel.id === p.id) card.classList.add("selected");
     const thumb = document.createElement("div");
     thumb.className = "preset-thumb";
     if (p.preview_url) {
@@ -183,10 +195,9 @@ function renderPresets(list) {
     }
     const title = document.createElement("div");
     title.className = "preset-title";
-    title.textContent = p.title;
+    title.textContent = presets.titleOf(p);
     card.appendChild(thumb);
     card.appendChild(title);
-
     if (locked) {
       const badge = document.createElement("div");
       badge.className = "preset-lock";
@@ -198,7 +209,6 @@ function renderPresets(list) {
       badge.textContent = "FREE";
       card.appendChild(badge);
     }
-
     on(card, "click", () => onPresetClick(p));
     els.presetGrid.appendChild(card);
   }
@@ -206,26 +216,18 @@ function renderPresets(list) {
 
 async function onPresetClick(preset) {
   const locked = !presets.isAccessible(preset.id);
-  if (locked) {
-    openProModal(preset);
-    return;
-  }
-  // Снимаем выделение со всех, ставим на текущий
+  if (locked) { openProModal(preset); return; }
   $$(".preset-card", els.presetGrid).forEach((c) =>
-    c.classList.toggle("selected", c.dataset.id === preset.id)
-  );
+    c.classList.toggle("selected", c.dataset.id === preset.id));
   presets.select(preset.id);
   refreshGenerateBtn();
 }
 
 function openProModal(preset) {
-  els.proStyleName.textContent = preset?.title || "—";
+  els.proStyleName.textContent = preset ? presets.titleOf(preset) : "—";
   openModal("proModal");
 }
 
-// ----------------------------------------------------------------
-// GENERATE
-// ----------------------------------------------------------------
 function refreshGenerateBtn() {
   const sel = presets.selected();
   const prompt = els.promptInput.value.trim();
@@ -236,98 +238,51 @@ function refreshGenerateBtn() {
 
 async function onGenerateClick() {
   const sel = presets.selected();
-  if (!sel) { toast("Выбери стиль", "info"); return; }
+  if (!sel) { toast(t("toast.select.style"), "info"); return; }
   const userPrompt = els.promptInput.value.trim();
-  if (!userPrompt) { toast("Опиши, что нарисовать", "info"); return; }
-
-  setGenerating(true);
-  hideError();
-  hideBatch();
-  showSpinner(true);
-
+  if (!userPrompt) { toast(t("toast.enter.prompt"), "info"); return; }
+  setGenerating(true); hideError(); hideBatch(); showSpinner(true);
   try {
     const result = await generate({ styleId: sel.id, userPrompt });
     lastResult = result;
     renderResult(result);
   } catch (e) {
-    if (e instanceof GenProErr || e instanceof ProLockedError) {
-      openProModal(sel);
-    } else {
-      showError(e.message || String(e));
-      toast("Ошибка генерации: " + (e.message || e), "error");
-    }
-  } finally {
-    setGenerating(false);
-    showSpinner(false);
-  }
+    if (e instanceof GenProErr || e instanceof ProLockedError) { openProModal(sel); }
+    else { showError(e.message || String(e)); toast(e.message || String(e), "error"); }
+  } finally { setGenerating(false); showSpinner(false); }
 }
 
 async function onBatchClick() {
   const sel = presets.selected();
-  if (!sel) { toast("Выбери стиль", "info"); return; }
+  if (!sel) { toast(t("toast.select.style"), "info"); return; }
   const userPrompt = els.promptInput.value.trim();
   if (!userPrompt) return;
   if (!auth.isPro()) { openProModal(sel); return; }
-
-  setGenerating(true);
-  hideError();
-  els.resultImage.hidden = true;
-  els.resultPlaceholder.hidden = true;
-  showSpinner(true);
-
-  // показываем batch grid
+  setGenerating(true); hideError();
+  els.resultImage.hidden = true; els.resultPlaceholder.hidden = true; showSpinner(true);
   els.resultBatch.hidden = false;
   batchResults = new Array(4).fill(null);
-  els.batchItems.forEach((el, i) => {
-    el.classList.add("loading");
-    el.classList.remove("active");
-    el.style.backgroundImage = "";
-  });
+  els.batchItems.forEach((el) => { el.classList.add("loading"); el.classList.remove("active"); el.style.backgroundImage = ""; });
   els.batchItems[0].classList.add("active");
-
   try {
-    await generateBatch({
-      styleId: sel.id,
-      userPrompt,
-      onItem: (i, r, err) => {
-        const el = els.batchItems[i];
-        el.classList.remove("loading");
-        if (r) {
-          batchResults[i] = r;
-          el.style.backgroundImage = `url("${r.dataUrl}")`;
-        } else if (err) {
-          el.style.backgroundImage = "";
-          el.title = err.message;
-        }
-      },
-    });
-    // выберем первый успешный
+    await generateBatch({ styleId: sel.id, userPrompt, onItem: (i, r, err) => {
+      const el = els.batchItems[i];
+      el.classList.remove("loading");
+      if (r) { batchResults[i] = r; el.style.backgroundImage = `url("${r.dataUrl}")`; }
+      else if (err) { el.style.backgroundImage = ""; el.title = err.message; }
+    }});
     const firstOk = batchResults.findIndex((r) => r && !r.error);
-    if (firstOk >= 0) {
-      selectBatch(firstOk);
-    }
-  } catch (e) {
-    showError(e.message || String(e));
-  } finally {
-    setGenerating(false);
-    showSpinner(false);
-  }
+    if (firstOk >= 0) selectBatch(firstOk);
+  } catch (e) { showError(e.message || String(e)); }
+  finally { setGenerating(false); showSpinner(false); }
 }
 
 function selectBatch(i) {
-  els.batchItems.forEach((el, j) =>
-    el.classList.toggle("active", j === i)
-  );
+  els.batchItems.forEach((el, j) => el.classList.toggle("active", j === i));
   const r = batchResults[i];
-  if (r && !r.error) {
-    lastResult = r;
-    renderResult(r, { keepBatch: true });
-  }
+  if (r && !r.error) { lastResult = r; renderResult(r, { keepBatch: true }); }
 }
 
-// ----------------------------------------------------------------
-// RESULT RENDERING
-// ----------------------------------------------------------------
 function renderResult(result, opts = {}) {
   els.resultImage.src = result.dataUrl;
   els.resultImage.hidden = false;
@@ -337,65 +292,43 @@ function renderResult(result, opts = {}) {
   els.resultStyle.textContent = result.styleTitle;
   els.resultPrompt.textContent = result.prompt;
   els.resultPrompt.title = result.prompt;
-  if (!opts.keepBatch) {
-    els.resultBatch.hidden = true;
-  }
+  if (!opts.keepBatch) els.resultBatch.hidden = true;
 }
 
 function showSpinner(show) {
   els.resultSpinner.hidden = !show;
-  if (show) {
-    els.resultImage.hidden = true;
-    els.resultPlaceholder.hidden = true;
-  }
+  if (show) { els.resultImage.hidden = true; els.resultPlaceholder.hidden = true; }
 }
 
 function setGenerating(isOn) {
-  els.generateBtn.disabled = isOn || !presets.selected() || !els.promptInput.value.trim();
-  els.generateBtn.querySelector(".btn-generate-text").textContent = isOn
-    ? "Генерация…"
-    : "Сгенерировать";
-  els.batchBtn.disabled = isOn || !auth.isPro() || !presets.selected() || !els.promptInput.value.trim();
+  const sel = presets.selected();
+  const hasPrompt = !!els.promptInput.value.trim();
+  els.generateBtn.disabled = isOn || !sel || !hasPrompt;
+  els.generateBtn.querySelector(".btn-generate-text").textContent = isOn ? t("btn.generate.loading") : t("btn.generate");
+  els.batchBtn.disabled = isOn || !auth.isPro() || !sel || !hasPrompt;
   document.body.style.cursor = isOn ? "progress" : "";
 }
 
 function hideBatch() {
   els.resultBatch.hidden = true;
-  els.batchItems.forEach((el) => {
-    el.classList.remove("loading", "active");
-    el.style.backgroundImage = "";
-  });
+  els.batchItems.forEach((el) => { el.classList.remove("loading", "active"); el.style.backgroundImage = ""; });
   batchResults = [];
 }
 
-function showError(msg) {
-  els.resultError.hidden = false;
-  els.resultErrorText.textContent = msg;
-}
-function hideError() {
-  els.resultError.hidden = true;
-  els.resultErrorText.textContent = "";
-}
+function showError(msg) { els.resultError.hidden = false; els.resultErrorText.textContent = msg; }
+function hideError() { els.resultError.hidden = true; els.resultErrorText.textContent = ""; }
 
-// ----------------------------------------------------------------
-// DOWNLOAD + COLLECTION
-// ----------------------------------------------------------------
-async function onDownload() {
+function onDownload() {
   if (!lastResult?.dataUrl) return;
   const fname = `spritecraft_${slugify(lastResult.styleTitle)}_${slugify(lastResult.prompt)}.png`;
   downloadDataUrl(lastResult.dataUrl, fname);
-  toast("Скачивание началось", "success", 2000);
+  toast(t("toast.download.start"), "success", 2000);
 }
 
 function onSaveToCollection() {
   if (!lastResult?.dataUrl) return;
-  collection.add({
-    dataUrl: lastResult.dataUrl,
-    styleId: lastResult.styleId,
-    styleTitle: lastResult.styleTitle,
-    prompt: lastResult.prompt,
-  });
-  toast("Сохранено в коллекцию", "success", 2000);
+  collection.add({ dataUrl: lastResult.dataUrl, styleId: lastResult.styleId, styleTitle: lastResult.styleTitle, prompt: lastResult.prompt });
+  toast(t("toast.saved"), "success", 2000);
   renderCollection();
 }
 
@@ -407,12 +340,14 @@ function updateCollectionBadge() {
 
 function renderCollection() {
   const items = collection.list();
-  els.collectionCount.textContent = `${items.length} ассет${plural(items.length, "", "а", "ов")}`;
+  const lang = getLang();
+  const suffix = lang === "ru" ? " " + pluralRu(items.length, "ассет", "ассета", "ассетов") : (items.length === 1 ? " asset" : " assets");
+  els.collectionCount.textContent = `${items.length}${suffix}`;
   els.collectionGrid.innerHTML = "";
   if (!items.length) {
     const empty = document.createElement("p");
     empty.className = "collection-empty";
-    empty.textContent = "Пока пусто. Сгенерируй ассет и нажми «Сохранить».";
+    empty.textContent = t("collection.empty");
     els.collectionGrid.appendChild(empty);
     return;
   }
@@ -421,27 +356,10 @@ function renderCollection() {
     div.className = "collection-item";
     div.style.backgroundImage = `url("${item.dataUrl}")`;
     div.title = `${item.styleTitle} — ${item.prompt}`;
-    div.innerHTML = `
-      <button class="collection-item-del" title="Удалить">×</button>
-      <div class="collection-item-meta">
-        <strong>${escapeHtml(item.styleTitle)}</strong><br/>
-        ${escapeHtml(item.prompt)}
-      </div>
-    `;
+    div.innerHTML = `<button class="collection-item-del" title="×">×</button><div class="collection-item-meta"><strong>${escapeHtml(item.styleTitle)}</strong>${escapeHtml(item.prompt)}</div>`;
     on(div, "click", (e) => {
-      if (e.target.classList.contains("collection-item-del")) {
-        e.stopPropagation();
-        collection.remove(item.id);
-        renderCollection();
-        return;
-      }
-      // Показать в result area
-      lastResult = {
-        dataUrl: item.dataUrl,
-        styleId: item.styleId,
-        styleTitle: item.styleTitle,
-        prompt: item.prompt,
-      };
+      if (e.target.classList.contains("collection-item-del")) { e.stopPropagation(); collection.remove(item.id); renderCollection(); return; }
+      lastResult = { dataUrl: item.dataUrl, styleId: item.styleId, styleTitle: item.styleTitle, prompt: item.prompt };
       renderResult(lastResult);
       closeModal("collectionModal");
     });
@@ -450,41 +368,36 @@ function renderCollection() {
 }
 
 function onClearCollection() {
-  if (!confirm("Удалить все ассеты из коллекции?")) return;
+  const msg = getLang() === "en" ? "Delete all assets?" : "Удалить все ассеты из коллекции?";
+  if (!confirm(msg)) return;
   collection.clear();
   renderCollection();
 }
 
-// ----------------------------------------------------------------
-// SETTINGS
-// ----------------------------------------------------------------
 function updateApiKeyVisibility() {
   const provider = els.providerSelect.value;
   const needsKey = CONFIG.PROVIDERS[provider]?.needsKey;
   els.apiKeyGroup.style.display = needsKey ? "" : "none";
+  els.keyHintCards.forEach((card) => {
+    const forProvider = card.dataset.showFor;
+    card.style.display = forProvider === provider ? "" : "none";
+  });
 }
 
 function onSaveSettings() {
-  const settings = {
-    provider: els.providerSelect.value,
-    apiKey: els.apiKeyInput.value.trim(),
-    imageSize: Number(els.imageSizeSelect.value),
-  };
+  const settings = { provider: els.providerSelect.value, apiKey: els.apiKeyInput.value.trim(), imageSize: Number(els.imageSizeSelect.value) };
   saveSettings(settings);
   closeModal("settingsModal");
-  toast("Настройки сохранены", "success");
+  toast(t("toast.settings.saved"), "success");
   refreshGenerateBtn();
 }
 
-// ----------------------------------------------------------------
-// AUTH MODAL
-// ----------------------------------------------------------------
 function switchAuthMode() {
   authMode = authMode === "signin" ? "signup" : "signin";
-  els.authModalTitle.textContent = authMode === "signin" ? "Вход" : "Регистрация";
-  els.authSubmit.textContent = authMode === "signin" ? "Войти" : "Зарегистрироваться";
-  els.authSwitchText.textContent = authMode === "signin" ? "Нет аккаунта?" : "Уже есть аккаунт?";
-  els.authSwitch.textContent = authMode === "signin" ? "Зарегистрироваться" : "Войти";
+  els.authModalTitle.textContent = authMode === "signin" ? t("auth.signin.title") : t("auth.signup.title");
+  els.authSubmit.textContent = authMode === "signin" ? t("auth.submit.signin") : t("auth.submit.signup");
+  els.authSwitchText.textContent = authMode === "signin" ? t("auth.switch.toSignup") : t("auth.switch.toSignin");
+  els.authSwitch.textContent = authMode === "signin" ? t("auth.switch.signup") : t("auth.switch.signin");
 }
 
 async function onAuthSubmit(e) {
@@ -493,59 +406,36 @@ async function onAuthSubmit(e) {
   const password = els.authPassword.value;
   els.authError.hidden = true;
   els.authSubmit.disabled = true;
-  els.authSubmit.textContent = "Подождите…";
+  els.authSubmit.textContent = "...";
   try {
-    if (authMode === "signin") {
-      await auth.signIn(email, password);
-      toast("Добро пожаловать!", "success");
-    } else {
-      await auth.signUp(email, password);
-      toast("Подтверди email и войди", "info");
-    }
+    if (authMode === "signin") { await auth.signIn(email, password); toast(t("toast.welcome"), "success"); }
+    else { await auth.signUp(email, password); }
     closeModal("authModal");
     renderAuth();
   } catch (err) {
-    els.authError.textContent = err?.message || "Ошибка";
+    els.authError.textContent = err?.message || "Error";
     els.authError.hidden = false;
   } finally {
     els.authSubmit.disabled = false;
-    els.authSubmit.textContent = authMode === "signin" ? "Войти" : "Зарегистрироваться";
+    els.authSubmit.textContent = authMode === "signin" ? t("auth.submit.signin") : t("auth.submit.signup");
   }
 }
 
-// ----------------------------------------------------------------
-// PRO MODAL PAYMENT
-// ----------------------------------------------------------------
 function onPayCrypto() {
   const url = CONFIG.PRO.PAY_CRYPTO_URL;
-  if (url) {
-    window.open(url, "_blank", "noopener");
-  } else {
-    toast("Скоро подключим USDT. Напиши нам для ранней активации.", "info", 5000);
-    window.open(CONFIG.PRO.CONTACT_URL, "_blank", "noopener");
-  }
+  if (url) window.open(url, "_blank", "noopener");
+  else { toast(t("toast.payment.crypto.soon"), "info", 5000); window.open(CONFIG.PRO.CONTACT_URL, "_blank", "noopener"); }
 }
 function onPayTribute() {
   const url = CONFIG.PRO.PAY_TRIBUTE_URL;
-  if (url) {
-    window.open(url, "_blank", "noopener");
-  } else {
-    toast("Скоро подключим Tribute/Boosty.", "info", 5000);
-    window.open(CONFIG.PRO.CONTACT_URL, "_blank", "noopener");
-  }
+  if (url) window.open(url, "_blank", "noopener");
+  else { toast(t("toast.payment.tribute.soon"), "info", 5000); window.open(CONFIG.PRO.CONTACT_URL, "_blank", "noopener"); }
 }
 
-// ----------------------------------------------------------------
-// PRO UI
-// ----------------------------------------------------------------
 function refreshProUi() {
   const isPro = auth.isPro();
   els.batchBtn.disabled = !presets.selected() || !els.promptInput.value.trim() || !isPro;
   els.transparentBg.disabled = !isPro;
-  if (isPro) {
-    els.transparentBg.parentElement?.querySelector("span")?.classList.remove("dim");
-  }
-  // Перерисуем замки на пресетах
   $$(".preset-card", els.presetGrid).forEach((card) => {
     const id = card.dataset.id;
     const p = presets.byId(id);
@@ -554,127 +444,56 @@ function refreshProUi() {
     card.classList.toggle("locked", locked);
     const lock = card.querySelector(".preset-lock");
     const free = card.querySelector(".preset-free");
-    if (locked && !lock) {
-      const b = document.createElement("div");
-      b.className = "preset-lock";
-      b.textContent = "PRO";
-      card.appendChild(b);
-    }
-    if (!locked && lock) {
-      lock.remove();
-      if (p.is_free && !free) {
-        const f = document.createElement("div");
-        f.className = "preset-free";
-        f.textContent = "FREE";
-        card.appendChild(f);
-      }
-    }
+    if (locked && !lock) { const b = document.createElement("div"); b.className = "preset-lock"; b.textContent = "PRO"; card.appendChild(b); }
+    if (!locked && lock) { lock.remove(); if (p.is_free && !free) { const f = document.createElement("div"); f.className = "preset-free"; f.textContent = "FREE"; card.appendChild(f); } }
   });
 }
 
-// ----------------------------------------------------------------
-// EVENTS
-// ----------------------------------------------------------------
 function bindEvents() {
+  bindLanguageSwitch();
   on(els.promptInput, "input", refreshGenerateBtn);
-  on(els.promptInput, "keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      onGenerateClick();
-    }
-  });
+  on(els.promptInput, "keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onGenerateClick(); } });
   on(els.generateBtn, "click", onGenerateClick);
   on(els.batchBtn, "click", onBatchClick);
   on(els.downloadBtn, "click", onDownload);
   on(els.saveToCollectionBtn, "click", onSaveToCollection);
-
   on(els.settingsBtn, "click", () => openModal("settingsModal"));
-  on(els.collectionBtn, "click", () => {
-    renderCollection();
-    openModal("collectionModal");
-  });
+  on(els.collectionBtn, "click", () => { renderCollection(); openModal("collectionModal"); });
   on(els.clearCollectionBtn, "click", onClearCollection);
-
   on(els.signInBtn, "click", () => {
     if (DEMO_MODE) {
-      toast("Demo-режим: Supabase не настроен. См. README, как включить вход.", "info", 5000);
-      // Простой шорткат для разработчика: двойной клик по "Войти" включает тестовый Pro
-      if (window.__scDevPro) {
-        auth.setProForTest();
-        renderAuth();
-        refreshProUi();
-      }
+      toast(t("toast.demo.signin"), "info", 5000);
+      if (window.__scDevPro) { auth.setProForTest(); renderAuth(); refreshProUi(); }
       return;
     }
-    authMode = "signin";
-    switchAuthMode();
-    openModal("authModal");
+    authMode = "signin"; switchAuthMode(); openModal("authModal");
   });
-
   on(els.authSwitch, "click", switchAuthMode);
   on(els.authForm, "submit", onAuthSubmit);
-
   on(els.providerSelect, "change", updateApiKeyVisibility);
   on(els.saveSettingsBtn, "click", onSaveSettings);
-  on(els.toggleKeyVisibility, "click", () => {
-    els.apiKeyInput.type = els.apiKeyInput.type === "password" ? "text" : "password";
-  });
-
+  on(els.toggleKeyVisibility, "click", () => { els.apiKeyInput.type = els.apiKeyInput.type === "password" ? "text" : "password"; });
   on(els.payCryptoBtn, "click", onPayCrypto);
   on(els.payTributeBtn, "click", onPayTribute);
-
-  // batch items
   els.batchItems.forEach((el, i) => on(el, "click", () => selectBatch(i)));
-
-  // close on backdrop / [data-close]
   $$(".modal").forEach((modal) => {
     const closeEls = $$("[data-close]", modal);
     closeEls.forEach((el) => on(el, "click", () => closeModal(modal.id)));
   });
-  on(document, "keydown", (e) => {
-    if (e.key === "Escape") {
-      $$(".modal").forEach((m) => closeModal(m.id));
-    }
-  });
-
-  // auth change → refresh UI
-  on(auth, "change", () => {
-    renderAuth();
-    refreshProUi();
-  });
-
-  // dev shortcut
+  on(document, "keydown", (e) => { if (e.key === "Escape") { $$(".modal").forEach((m) => closeModal(m.id)); } });
+  on(auth, "change", () => { renderAuth(); refreshProUi(); });
   window.__scDevPro = false;
-  console.info(
-    "%cSpriteCraft",
-    "color:#6366f1;font-weight:bold;font-size:14px",
-    "Demo mode:", DEMO_MODE,
-    "\nTo test Pro in demo: run `window.__scDevPro = true` then click Sign In."
-  );
+  console.info("%cSpriteCraft v2.0", "color:#818cf8;font-weight:bold;font-size:14px", "Demo mode:", DEMO_MODE, " | Language:", getLang(), "\nDev: run `window.__scDevPro = true` then click Sign In to test Pro.");
 }
 
-// ----------------------------------------------------------------
-// helpers
-// ----------------------------------------------------------------
 function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  }[c]));
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 function slugify(s) {
-  return String(s || "").toLowerCase().trim()
-    .replace(/[^a-zа-я0-9]+/gi, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "asset";
-}
-function plural(n, one, few, many) {
-  const m = n % 10, mm = n % 100;
-  if (mm >= 11 && mm <= 14) return many;
-  if (m === 1) return one;
-  if (m >= 2 && m <= 4) return few;
-  return many;
+  return String(s || "").toLowerCase().trim().replace(/[^a-zа-я0-9]+/gi, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "asset";
 }
 
-// go
 init().catch((e) => {
   console.error("SpriteCraft init failed:", e);
-  toast("Не удалось запустить приложение. См. консоль.", "error", 8000);
+  toast(t("toast.init.failed"), "error", 8000);
 });
