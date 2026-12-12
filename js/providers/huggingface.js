@@ -9,7 +9,7 @@
  *   - stabilityai/stable-diffusion-xl-base-1.0   (SDXL, качество)
  *
  * Запрос:
- *   POST https://api-inference.huggingface.co/models/{model}
+ *   POST https://router.huggingface.co/hf-inference/models/{model}
  *   Headers: Authorization: Bearer {hf_xxx}
  *   Body: { inputs: "<prompt>", parameters: { width, height, num_inference_steps } }
  * Ответ: image/png (binary blob)
@@ -28,7 +28,7 @@ export async function generate({ prompt, size, apiKey, config, model }) {
     );
   }
   const useModel = model || config.defaultModel || "black-forest-labs/FLUX.1-schnell";
-  const endpoint = `https://api-inference.huggingface.co/models/${useModel}`;
+  const endpoint = `https://router.huggingface.co/hf-inference/models/${useModel}`;
 
   const isFlux = useModel.toLowerCase().includes("flux");
   const body = {
