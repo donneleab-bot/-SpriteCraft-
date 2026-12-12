@@ -1,15 +1,13 @@
 -- ============================================================
 --  SpriteCraft — схема Supabase
 --  Запусти целиком в Supabase → SQL Editor.
---  Версия: 1.0
+--  Версия: 2.0 — добавлена колонка category, 40 пресетов в 6 категориях.
 -- ============================================================
 --  Структура:
 --    table  public.profiles        — профиль пользователя (is_pro, free_generations)
---    table  public.presets_data    — полные данные пресетов (включая system_prompt)
+--    table  public.presets_data    — полные данные пресетов (включая system_prompt, category)
 --    view   public.presets         — представление, которое открывает system_prompt
 --                                    только Free-пресетам или Pro-пользователям.
---  Это позволяет фронтенду (js/presets.js) обращаться к таблице
---  `presets` обычным `select *`, а RLS-логика зашита в VIEW.
 -- ============================================================
 
 -- ---------- 1. PROFILES ----------
@@ -42,9 +40,13 @@ create trigger on_auth_user_created
   for each row execute function public.handle_new_user();
 
 -- ---------- 2. PRESETS_DATA (private table) ----------
-create table if not exists public.presets_data (
+-- v2.0: добавлена колонка category и title_en
+drop table if exists public.presets_data;
+create table public.presets_data (
   id             text        primary key,
   title          text        not null,
+  title_en       text,
+  category       text        not null default 'icons',  -- icons|characters|pixel|textures|stickers|horror
   is_free        boolean     not null default true,
   preview_url    text        not null,
   system_prompt  text        not null,
@@ -54,6 +56,7 @@ create table if not exists public.presets_data (
 
 create index if not exists presets_data_sort_order_idx on public.presets_data (sort_order);
 create index if not exists presets_data_is_free_idx    on public.presets_data (is_free);
+create index if not exists presets_data_category_idx   on public.presets_data (category);
 
 -- ---------- 3. VIEW presets (public, conditional system_prompt) ----------
 -- Если пресет бесплатный — system_prompt виден всем.
@@ -63,6 +66,8 @@ create or replace view public.presets as
 select
   p.id,
   p.title,
+  p.title_en,
+  p.category,
   p.preview_url,
   p.is_free,
   p.sort_order,
@@ -90,11 +95,9 @@ drop policy if exists "profiles_update_self" on public.profiles;
 create policy "profiles_update_self"
   on public.profiles for update
   using (auth.uid() = id)
-  -- юзер не может сам себе включить is_pro (только service_role на бэке)
   with check (auth.uid() = id);
 
 -- presets_data: только service_role имеет полный доступ.
--- Анонимы и authenticated читают через view presets, не через таблицу.
 drop policy if exists "presets_data_deny_anon" on public.presets_data;
 create policy "presets_data_deny_anon"
   on public.presets_data for select
@@ -130,10 +133,13 @@ create trigger touch_profiles
 --  Для админки: чтобы добавить новый пресет, используй
 --  service_role (например, через Supabase Dashboard или edge function):
 --
---    insert into public.presets_data (id, title, is_free, preview_url, system_prompt, sort_order)
---    values ('pro-new-style', 'Новый стиль', false, 'https://...webp', '...', 50);
+--    insert into public.presets_data (id, title, title_en, category, is_free, preview_url, system_prompt, sort_order)
+--    values ('pro-new-style', 'Новый стиль', 'New Style', 'icons', false, 'https://...webp', '...', 50);
 --
 --  Чтобы выдать Pro конкретному юзеру:
 --
 --    update public.profiles set is_pro = true where email = 'user@example.com';
+--
+--  Допустимые значения category:
+--    'icons', 'characters', 'pixel', 'textures', 'stickers', 'horror'
 -- ============================================================
